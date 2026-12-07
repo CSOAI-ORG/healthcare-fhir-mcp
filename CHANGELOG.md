@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-07
+
+### Security
+
+- `create_observation`: declare explicit external write side effects (`POST /Observation`, `readOnlyHint=False`, `idempotentHint=False`, `openWorldHint=True`) across tool docstrings and server cards, replacing inaccurate read-only boilerplate.
+- `create_observation`: enforce host confirmation elicitation (`ctx.elicit`) when supported by the MCP client, and fail closed (`CONFIRMATION_REQUIRED`) unless `confirm_write=True` on non-eliciting clients.
+- `create_observation`: emit structured audit records (`WRITTEN`, `DECLINED`, `CONFIRMATION_REQUIRED`, `REJECTED_SAFETY`, `ERROR`) with SHA-256 hashed `Patient/<id>` and requester identifiers (`FHIR_AUDIT_LOG_PATH` optional append log) so raw patient identifiers are never written to audit logs.
+
 ## [1.0.0] - 2026-05-07
 
 ### Added
