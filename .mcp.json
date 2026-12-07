@@ -1,7 +1,7 @@
 {
   "name": "healthcare-fhir-mcp",
   "description": "Healthcare Fhir tools for AI agents. Capabilities: search patients, get patient, search conditions. Built by MEOK AI Labs.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "tools": [
     {
       "name": "search_patients",
@@ -108,7 +108,13 @@
     },
     {
       "name": "create_observation",
-      "description": "Record a new observation (vital sign, lab result) for a patient.",
+      "description": "Write a new Observation (vital sign, lab result) to the external FHIR R4 server (POST /Observation). Requires MCP confirmation elicitation or confirm_write=true and emits a hashed-patient audit record.",
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
       "parameters": {
         "type": "object",
         "properties": {
@@ -128,6 +134,12 @@
             "type": "string"
           },
           "status": {
+            "type": "string"
+          },
+          "confirm_write": {
+            "type": "boolean"
+          },
+          "requester_id": {
             "type": "string"
           }
         },

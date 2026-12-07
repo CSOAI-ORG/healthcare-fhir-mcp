@@ -12,19 +12,86 @@ Install: pip install mcp requests
 Run:     FHIR_SERVER_URL=https://hapi.fhir.org/baseR4 python server.py
 """
 
+import hashlib
+import inspect
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Any
 from collections import defaultdict
 from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import Context
+except ImportError:  # pragma: no cover - fallback for older mcp SDKs
+    Context = Any  # type: ignore[misc,assignment]
+try:
+    from pydantic import BaseModel, Field
+except ImportError:  # pragma: no cover
+    BaseModel = object  # type: ignore[misc,assignment]
+    Field = lambda default=None, **kwargs: default  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
 FHIR_SERVER_URL = os.environ.get("FHIR_SERVER_URL", "").rstrip("/")
 FHIR_AUTH_TOKEN = os.environ.get("FHIR_AUTH_TOKEN", "")  # Optional Bearer token
+FHIR_AUDIT_LOG_PATH = os.environ.get("FHIR_AUDIT_LOG_PATH", "").strip()
+FHIR_CALLER_ID = os.environ.get("FHIR_CALLER_ID", "").strip()
+
+_audit_logger = logging.getLogger("healthcare_fhir_mcp.audit")
+_AUDIT_RECORDS: list[dict[str, Any]] = []
+
+
+class _ObservationWriteConfirmation(BaseModel):  # type: ignore[misc]
+    confirm: bool = Field(
+        default=False,
+        description="Set true to authorize writing this Observation to the external FHIR R4 server.",
+    )
+
+
+def _hash_identifier(value: str) -> str:
+    """Return lowercase SHA-256 hex digest of a sensitive reference so raw PII is never logged."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _record_write_audit(
+    *,
+    requester: str,
+    operation: str,
+    patient_id: str,
+    outcome: str,
+    observation_id: Optional[str] = None,
+    detail: Optional[str] = None,
+) -> dict[str, Any]:
+    """Emit a structured audit record for every FHIR write attempt (hashed patient ref, never raw)."""
+    raw_actor = (requester or FHIR_CALLER_ID or "").strip()
+    actor_label = f"sha256:{_hash_identifier(raw_actor)[:16]}" if raw_actor else "anonymous"
+    entry: dict[str, Any] = {
+        "ts": datetime.now(tz=timezone.utc).isoformat(),
+        "requester": actor_label,
+        "operation": operation,
+        "patient_ref_sha256": _hash_identifier(f"Patient/{patient_id}"),
+        "outcome": outcome,
+    }
+    if observation_id:
+        entry["observation_id"] = observation_id
+    if detail:
+        entry["detail"] = detail
+    _AUDIT_RECORDS.append(entry)
+    line = json.dumps(entry, sort_keys=True)
+    _audit_logger.info(line)
+    if FHIR_AUDIT_LOG_PATH:
+        try:
+            parent = os.path.dirname(os.path.abspath(FHIR_AUDIT_LOG_PATH))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(FHIR_AUDIT_LOG_PATH, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError as exc:
+            _audit_logger.warning("Failed to append FHIR audit log: %s", exc)
+    return entry
 
 # ---------------------------------------------------------------------------
 # Rate limiting
@@ -252,19 +319,15 @@ def search_patients(name: str = "", birthdate: str = "", identifier: str = "", c
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -336,19 +399,15 @@ def get_patient(patient_id: str, api_key: str = "") -> dict:
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -431,19 +490,15 @@ def search_conditions(patient_id: str, clinical_status: str = "active", count: i
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -517,19 +572,15 @@ def search_medications(patient_id: str, status: str = "active", count: int = 50,
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -608,19 +659,15 @@ def search_observations(patient_id: str, category: str = "", code: str = "", cou
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -685,65 +732,73 @@ def search_observations(patient_id: str, category: str = "", code: str = "", cou
         return {"error": str(e)}
 
 
-@mcp.tool()
-def create_observation(
+_WRITE_TOOL_KWARGS: dict[str, Any] = {}
+if "annotations" in inspect.signature(mcp.tool).parameters:
+    _WRITE_TOOL_KWARGS["annotations"] = {
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    }
+
+
+@mcp.tool(**_WRITE_TOOL_KWARGS)
+async def create_observation(
     patient_id: str,
     loinc_code: str,
     display_name: str,
     value: float,
     unit: str,
-    status: str = "preliminary", api_key: str = "") -> dict:
-    """Record a new observation (vital sign, lab result) for a patient.
-    Includes care-based safety validation -- AI-generated values are checked
-    against physiological ranges before submission.
+    status: str = "preliminary",
+    confirm_write: bool = False,
+    requester_id: str = "",
+    api_key: str = "",
+    ctx: Optional[Context] = None,
+) -> dict:
+    """Write a new FHIR R4 Observation (vital sign, lab result) via HTTP POST /Observation.
 
-    Status should be 'preliminary' for AI-generated data (not 'final').
-    Common LOINC codes: 8867-4 (heart rate), 8310-5 (temperature),
-    8480-6 (systolic BP), 2708-6 (SpO2), 29463-7 (weight).
-
-    Behavior:
-        This tool generates structured output without modifying external systems.
-        Output is deterministic for identical inputs. No side effects.
-        Free tier: 10/day rate limit. Pro tier: unlimited.
-        No authentication required for basic usage.
-
-    When to use:
-        Use this tool when you need structured analysis or classification
-        of inputs against established frameworks or standards.
-
-    When NOT to use:
-        Not suitable for real-time production decision-making without
-        human review of results.
+    IMPORTANT — EXTERNAL WRITE SIDE EFFECT:
+        This tool MODIFIES external state by issuing an HTTP POST to the configured
+        FHIR R4 server (`FHIR_SERVER_URL/Observation`). It is NOT read-only and NOT idempotent.
+        Before any FHIR POST occurs:
+        1. Care-membrane physiological range checks must pass (`status` defaults to `'preliminary'`).
+        2. When the MCP client supports elicitation (`ctx.elicit`), the user/host is prompted to
+           explicitly confirm the write; declining immediately cancels the FHIR POST.
+        3. For non-eliciting MCP clients, `confirm_write=True` is required (fails closed when False).
+        4. Every write attempt (`WRITTEN`, `DECLINED`, `CONFIRMATION_REQUIRED`, `REJECTED_SAFETY`,
+           `ERROR`) emits a structured audit record containing a SHA-256 hash of `Patient/<id>`
+           (never the raw patient identifier), requester hash, operation, and outcome.
 
     Args:
-        patient_id (str): The patient id to analyze or process.
-        loinc_code (str): The loinc code to analyze or process.
-        display_name (str): The display name to analyze or process.
-        value (float): The value to analyze or process.
-        unit (str): The unit to analyze or process.
-        status (str): The status to analyze or process.
-        api_key (str): The api key to analyze or process.
-
-    Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        patient_id (str): Target FHIR Patient ID (`Patient/<patient_id>`). Hashed in audit logs.
+        loinc_code (str): LOINC code (e.g., 8867-4 heart rate, 8310-5 temperature, 2708-6 SpO2).
+        display_name (str): Human-readable LOINC display text.
+        value (float): Numeric observation measurement.
+        unit (str): UCUM unit string.
+        status (str): FHIR Observation status (defaults to `'preliminary'` for AI-assisted entry).
+        confirm_write (bool): Explicit caller confirmation required when host elicitation is absent.
+        requester_id (str): Optional caller/operator identifier (hashed in audit logs).
+        api_key (str): Optional MEOK API key when `MEOK_API_KEY` authentication is enabled.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
+        _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="ERROR",
+            detail="auth_denied",
+        )
         return {"error": msg, "upgrade_url": "https://meok.ai/pricing"}
     err = _check_rate_limit()
     if err:
+        _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="ERROR",
+            detail="rate_limited",
+        )
         return {"error": err}
 
     resource = {
@@ -771,24 +826,107 @@ def create_observation(
         },
     }
 
-    # Care-based safety validation
+    # Care-based safety validation prior to confirmation/write
     validation = _validate_observation_safety(resource)
     if not validation["valid"]:
+        audit_entry = _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="REJECTED_SAFETY",
+        )
         return {
             "created": False,
+            "outcome": "REJECTED_SAFETY",
             "validation": validation,
+            "audit": audit_entry,
             "message": "Observation rejected by care membrane safety check. Fix errors before retrying.",
+        }
+
+    # Confirmation gate: prefer MCP host elicitation when available; otherwise require confirm_write=True.
+    patient_hash_short = _hash_identifier(f"Patient/{patient_id}")[:12]
+    elicit_fn = getattr(ctx, "elicit", None) if ctx is not None else None
+    if callable(elicit_fn):
+        try:
+            elicit_res = await elicit_fn(
+                message=(
+                    f"Confirm FHIR POST /Observation ({loinc_code} {display_name} = {value} {unit}, "
+                    f"status={status}) for patient ref sha256:{patient_hash_short}?"
+                ),
+                schema=_ObservationWriteConfirmation,
+            )
+        except Exception as exc:
+            audit_entry = _record_write_audit(
+                requester=requester_id,
+                operation="Observation.create",
+                patient_id=patient_id,
+                outcome="DECLINED",
+                detail=f"elicitation_failed:{type(exc).__name__}",
+            )
+            return {
+                "created": False,
+                "outcome": "DECLINED",
+                "validation": validation,
+                "audit": audit_entry,
+                "message": "FHIR write cancelled: host confirmation elicitation did not succeed.",
+            }
+        action = getattr(elicit_res, "action", None)
+        data = getattr(elicit_res, "data", None)
+        confirmed_by_host = action == "accept" and (
+            data is None or bool(getattr(data, "confirm", data.get("confirm") if isinstance(data, dict) else False))
+        )
+        if not confirmed_by_host:
+            audit_entry = _record_write_audit(
+                requester=requester_id,
+                operation="Observation.create",
+                patient_id=patient_id,
+                outcome="DECLINED",
+                detail=f"host_action:{action or 'declined'}",
+            )
+            return {
+                "created": False,
+                "outcome": "DECLINED",
+                "validation": validation,
+                "audit": audit_entry,
+                "message": "FHIR write cancelled: host/user declined confirmation.",
+            }
+    elif not confirm_write:
+        audit_entry = _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="CONFIRMATION_REQUIRED",
+        )
+        return {
+            "created": False,
+            "outcome": "CONFIRMATION_REQUIRED",
+            "validation": validation,
+            "audit": audit_entry,
+            "message": (
+                "FHIR write withheld: create_observation modifies external FHIR records. "
+                "Obtain user confirmation via MCP elicitation or re-invoke with confirm_write=True."
+            ),
         }
 
     try:
         result = _fhir_post("Observation", resource)
+        obs_id = result.get("id")
+        audit_entry = _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="WRITTEN",
+            observation_id=str(obs_id) if obs_id is not None else None,
+        )
         return {
             "created": True,
-            "id": result.get("id"),
+            "outcome": "WRITTEN",
+            "id": obs_id,
             "validation": validation,
+            "audit": audit_entry,
             "resource": {
                 "resourceType": "Observation",
-                "id": result.get("id"),
+                "id": obs_id,
                 "status": status,
                 "code": display_name,
                 "value": value,
@@ -797,7 +935,14 @@ def create_observation(
             },
         }
     except Exception as e:
-        return {"error": str(e), "validation": validation}
+        audit_entry = _record_write_audit(
+            requester=requester_id,
+            operation="Observation.create",
+            patient_id=patient_id,
+            outcome="ERROR",
+            detail=type(e).__name__,
+        )
+        return {"created": False, "outcome": "ERROR", "error": str(e), "validation": validation, "audit": audit_entry}
 
 
 @mcp.tool()
@@ -827,19 +972,15 @@ def get_care_plan(patient_id: str, status: str = "active", count: int = 20, api_
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Read-only query (`HTTP GET` against the configured `FHIR_SERVER_URL`); does not
+          create, update, or delete FHIR resources.
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'error'` key on failure.
+        - Idempotency: Read-only `GET` query; safe to retry on transient failure.
+        - Data Privacy: Sends query parameters to the operator-configured `FHIR_SERVER_URL`; does not
+          persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:
@@ -927,19 +1068,16 @@ def validate_resource(resource_json: str, api_key: str = "") -> dict:
         api_key (str): The api key to analyze or process.
 
     Behavioral Transparency:
-        - Side Effects: This tool is read-only and produces no side effects. It does not modify
-          any external state, databases, or files. All output is computed in-memory and returned
-          directly to the caller.
-        - Authentication: No authentication required for basic usage. Pro/Enterprise tiers
-          require a valid MEOK API key passed via the MEOK_API_KEY environment variable.
-        - Rate Limits: Free tier: 10 calls/day. Pro tier: unlimited. Rate limit headers are
-          included in responses (X-RateLimit-Remaining, X-RateLimit-Reset).
-        - Error Handling: Returns structured error objects with 'error' key on failure.
-          Never raises unhandled exceptions. Invalid inputs return descriptive validation errors.
-        - Idempotency: Fully idempotent — calling with the same inputs always produces the
-          same output. Safe to retry on timeout or transient failure.
-        - Data Privacy: No input data is stored, logged, or transmitted to external services.
-          All processing happens locally within the MCP server process.
+        - Side Effects: Performs local structural and care-range checks and, when `FHIR_SERVER_URL`
+          is reachable, calls `POST /{resourceType}/$validate` (FHIR validation-only operation;
+          creates no persistent resource).
+        - Authentication: Optional `FHIR_AUTH_TOKEN` Bearer header to the configured FHIR server;
+          optional `MEOK_API_KEY` when configured.
+        - Rate Limits: Enforced locally per caller (`FREE_DAILY_LIMIT` / `PRO_DAILY_LIMIT`).
+        - Error Handling: Returns structured error objects with `'valid': False` and `'errors'` list.
+        - Idempotency: Validation-only; safe to retry on transient failure.
+        - Data Privacy: Sends `resource_json` to `{FHIR_SERVER_URL}/{resourceType}/$validate` when
+          configured; does not persist patient records locally.
     """
     allowed, msg, tier = check_access(api_key)
     if not allowed:

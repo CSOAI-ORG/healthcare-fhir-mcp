@@ -1,7 +1,7 @@
 {
   "name": "Healthcare FHIR MCP",
   "description": "FHIR R4 healthcare data server with care-based safety validation. Connects to any FHIR R4-compliant server. Requires FHIR_SERVER_URL env var. AI-generated clinical data is validated against physiological safety ranges.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "protocol_version": "2025-11-25",
   "publisher": {
     "name": "MEOK AI Labs",
@@ -42,7 +42,7 @@
     },
     {
       "name": "create_observation",
-      "description": "Record a new observation (vital sign, lab result) for a patient."
+      "description": "Write a new FHIR R4 Observation via POST /Observation (external write; requires confirmation elicitation or confirm_write=true and emits a hashed-patient audit record)."
     },
     {
       "name": "get_care_plan",
