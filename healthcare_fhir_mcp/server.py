@@ -34,7 +34,7 @@ FHIR_AUTH_TOKEN = os.environ.get("FHIR_AUTH_TOKEN", "")  # Optional Bearer token
 import os as _os
 import sys, os
 sys.path.insert(0, os.path.expanduser("~/clawd/meok-labs-engine/shared"))
-from auth_middleware import check_access
+from .auth_middleware import check_access
 import urllib.request as _meter_urlreq
 import urllib.error as _meter_urlerr
 _MEOK_API_KEY = _os.environ.get("MEOK_API_KEY", "")
