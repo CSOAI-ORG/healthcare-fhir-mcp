@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `create_observation`: enforce host confirmation elicitation (`ctx.elicit`) when supported by the MCP client, and fail closed (`CONFIRMATION_REQUIRED`) unless `confirm_write=True` on non-eliciting clients.
 - `create_observation`: emit structured audit records (`WRITTEN`, `DECLINED`, `CONFIRMATION_REQUIRED`, `REJECTED_SAFETY`, `ERROR`) with SHA-256 hashed `Patient/<id>` and requester identifiers (`FHIR_AUDIT_LOG_PATH` optional append log) so raw patient identifiers are never written to audit logs.
 
+### Credit
+
+- Reported through responsible disclosure by Karthik Karunanithi, independent researcher, who also re-tested the fix.
+
 ## [1.0.0] - 2026-05-07
 
 ### Added
