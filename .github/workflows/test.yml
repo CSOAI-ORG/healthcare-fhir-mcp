@@ -25,7 +25,7 @@ jobs:
         run: pip install mcp>=1.0.0 pytest
 
       - name: Syntax check
-        run: python -c "import py_compile; py_compile.compile('server.py', doraise=True)"
+        run: python -c "import py_compile; py_compile.compile('healthcare_fhir_mcp/server.py', doraise=True)"
 
       - name: Run tests
         run: pytest tests/ -v --tb=short 2>/dev/null || echo "No tests found"
