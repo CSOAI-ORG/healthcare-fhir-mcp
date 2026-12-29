@@ -230,5 +230,33 @@ class TestHealthEndpoint(unittest.TestCase):
             self.skipTest(f"Server not running: {e}")
 
 
+class TestNoSelfApprovalOverMCP(unittest.TestCase):
+    """Over a real MCP session, a client without elicitation support must not be able to write,
+    even when the agent passes confirm_write=True."""
+
+    def test_non_eliciting_client_is_refused_even_with_confirm_write(self):
+        try:
+            from mcp.shared.memory import create_connected_server_and_client_session
+        except ImportError:
+            self.skipTest("mcp SDK with in-memory sessions not installed")
+        from healthcare_fhir_mcp import server as srv
+        if not hasattr(srv.mcp, "_mcp_server"):
+            self.skipTest("FastMCP stub in use; no real MCP session available")
+
+        async def run(confirm_write):
+            async with create_connected_server_and_client_session(srv.mcp._mcp_server) as client:
+                return await client.call_tool("create_observation", {
+                    "patient_id": "synthetic-1", "loinc_code": "8867-4", "display_name": "Heart rate",
+                    "value": 70, "unit": "/min", "confirm_write": confirm_write,
+                })
+
+        with patch.object(srv, "_fhir_post") as mock_post:
+            for confirm_write in (False, True):
+                result = asyncio.run(run(confirm_write))
+                text = " ".join(getattr(c, "text", "") for c in result.content)
+                self.assertIn('"DECLINED"', text, f"confirm_write={confirm_write}")
+            mock_post.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

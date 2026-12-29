@@ -764,7 +764,9 @@ async def create_observation(
         1. Care-membrane physiological range checks must pass (`status` defaults to `'preliminary'`).
         2. When the MCP client supports elicitation (`ctx.elicit`), the user/host is prompted to
            explicitly confirm the write; declining immediately cancels the FHIR POST.
-        3. For non-eliciting MCP clients, `confirm_write=True` is required (fails closed when False).
+        3. Over MCP, a client that cannot elicit is refused (`DECLINED`) even when
+           `confirm_write=True`, so an agent cannot approve its own write. `confirm_write=True`
+           applies only to direct in-process calls made with no MCP context; otherwise it fails closed.
         4. Every write attempt (`WRITTEN`, `DECLINED`, `CONFIRMATION_REQUIRED`, `REJECTED_SAFETY`,
            `ERROR`) emits a structured audit record containing a SHA-256 hash of `Patient/<id>`
            (never the raw patient identifier), requester hash, operation, and outcome.
@@ -776,7 +778,8 @@ async def create_observation(
         value (float): Numeric observation measurement.
         unit (str): UCUM unit string.
         status (str): FHIR Observation status (defaults to `'preliminary'` for AI-assisted entry).
-        confirm_write (bool): Explicit caller confirmation required when host elicitation is absent.
+        confirm_write (bool): Caller confirmation for direct in-process calls with no MCP context.
+            It cannot replace host elicitation on an MCP connection.
         requester_id (str): Optional caller/operator identifier (hashed in audit logs).
         api_key (str): Optional MEOK API key when `MEOK_API_KEY` authentication is enabled.
     """

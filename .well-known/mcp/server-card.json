@@ -42,7 +42,7 @@
     },
     {
       "name": "create_observation",
-      "description": "Write a new FHIR R4 Observation via POST /Observation (external write; requires confirmation elicitation or confirm_write=true and emits a hashed-patient audit record)."
+      "description": "Write a new FHIR R4 Observation via POST /Observation (external write; requires the user's confirmation through MCP elicitation, and a client that cannot elicit is refused even with confirm_write=true; emits a hashed-patient audit record)."
     },
     {
       "name": "get_care_plan",

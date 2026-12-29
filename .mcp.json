@@ -108,7 +108,7 @@
     },
     {
       "name": "create_observation",
-      "description": "Write a new Observation (vital sign, lab result) to the external FHIR R4 server (POST /Observation). Requires MCP confirmation elicitation or confirm_write=true and emits a hashed-patient audit record.",
+      "description": "Write a new Observation (vital sign, lab result) to the external FHIR R4 server (POST /Observation). Requires the user's confirmation through MCP elicitation; a client that cannot elicit is refused even with confirm_write=true. Emits a hashed-patient audit record.",
       "annotations": {
         "readOnlyHint": false,
         "destructiveHint": false,
